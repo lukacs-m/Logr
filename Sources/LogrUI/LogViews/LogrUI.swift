@@ -6,8 +6,8 @@
 //
 
 import Combine
-import DequeModule
 import Logr
+import LogrNetwork
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -17,7 +17,7 @@ import UniformTypeIdentifiers
 /// - Real-time log display with automatic updates
 /// - Advanced filtering by level, category, and search text
 /// - Export and sharing in multiple formats (JSON, CSV, TXT)
-/// - AI-powered privacy scanning and issue summarization (iOS 26+)
+/// - Privacy scanning and issues grouped by call site, explained by Apple Intelligence where available
 /// - Expandable/collapsible log entries
 /// - Clear all logs functionality
 ///
@@ -52,11 +52,12 @@ import UniformTypeIdentifiers
 /// - Expand/collapse all log entries
 /// - Export logs in JSON, CSV, or plain text format
 /// - Share logs via system share sheet
-/// - Clear all logs with confirmation
+/// - Clear all logs with confirmation (and captured HTTP bodies, given a `\.networkLogger`)
+/// - Browse recorded HTTP requests in ``NetworkLogView``
 ///
-/// **AI Analysis** (iOS 26+)
+/// **Analysis**
 /// - Scan for privacy issues and PII exposure
-/// - Summarize critical issues and patterns
+/// - Review warnings, errors and faults grouped by call site, explained by Apple Intelligence (iOS and macOS 26+)
 ///
 /// ## Complete Example
 ///
@@ -67,8 +68,7 @@ import UniformTypeIdentifiers
 ///
 /// @main
 /// struct MyApp: App {
-///     // Stored-property initializers can't use `try`; in real code prefer a throwing `init()`.
-///     let logger = try! LogR(storage: SQLiteStorage())
+///     let logger = LogR(storage: .sqlite())
 ///
 ///     var body: some Scene {
 ///         WindowGroup {
@@ -99,6 +99,7 @@ import UniformTypeIdentifiers
 /// - ``init(functionalityFilter:)``
 public struct LogViewer: View {
     @Environment(\.logService) private var logr
+    @Environment(\.networkLogger) private var networkLogger
     @State private var logFilterPreferences = LogFilterPreferences()
     @State private var showingDeleteConfirmation = false
     @State private var presentedSheet: SheetDestination?
@@ -114,16 +115,24 @@ public struct LogViewer: View {
         case privacyLogChecks
         case issuesSummary
         case statistics
+        case network
 
         var id: Self {
             self
         }
     }
 
+    /// The optional parts of the viewer.
     public enum Functionalities: Equatable, CaseIterable {
+        /// The "Analyze logs" menu: the privacy scan and the issue summary.
         case analyser
+        /// Export and sharing.
         case sharing
+        /// The statistics sheet.
         case statistics
+        /// A Network button, shown while the logs hold an entry `NetworkLogger` recorded, that opens
+        /// ``NetworkLogView`` in a sheet.
+        case network
     }
 
     enum LogViewerError: LocalizedError {
@@ -159,8 +168,7 @@ public struct LogViewer: View {
     ///
     /// @main
     /// struct MyApp: App {
-    ///     // Stored-property initializers can't use `try`; in real code prefer a throwing `init()`.
-    ///     let logger = try! LogR()
+    ///     let logger = LogR()
     ///
     ///     var body: some Scene {
     ///         WindowGroup {
@@ -205,25 +213,19 @@ public struct LogViewer: View {
             FilterSheet()
                 .environment(logFilterPreferences)
         case .privacyLogChecks:
-            if #available(iOS 26.0, macOS 26.0, tvOS 26.0, watchOS 12.0, *) {
-                NavigationStack {
-                    PrivacyWarningsView()
-                }
-            } else {
-                NonAccessibleFeatureView()
+            NavigationStack {
+                PrivacyWarningsView()
             }
         case .issuesSummary:
-            if #available(iOS 26.0, macOS 26.0, tvOS 26.0, watchOS 12.0, *) {
-                NavigationStack {
-                    IssueSummaryView()
-                }
-            } else {
-                NonAccessibleFeatureView()
+            NavigationStack {
+                IssueSummaryView()
             }
         case .statistics:
             NavigationStack {
                 LogStatisticsView()
             }
+        case .network:
+            NetworkSheet()
         }
     }
 }
@@ -297,7 +299,7 @@ private extension LogViewer {
     }
 
     /// `nil` while the summary panel is hidden, so nothing schedules a refresh no one reads.
-    var compactStatisticsRefreshID: Deque<LogEntry>? {
+    var compactStatisticsRefreshID: LogEntries? {
         logFilterPreferences.showStatisticsPanel ? logr.recentLogs : nil
     }
 
@@ -365,6 +367,15 @@ private extension LogViewer {
 private extension LogViewer {
     var toolbarContent: some ToolbarContent {
         ToolbarItemGroup(placement: .primaryAction) {
+            if functionalityFilter.contains(.network),
+               logr.recentLogs.contains(where: { NetworkRequest($0) != nil }) {
+                Button {
+                    presentedSheet = .network
+                } label: {
+                    Label("Network", systemImage: "network")
+                }
+            }
+
             Button("Filters") {
                 presentedSheet = .filters
             }
@@ -406,39 +417,37 @@ private extension LogViewer {
 
     @ViewBuilder
     var logAnalyzeMenu: some View {
-        if logr.canAnalyseLogs {
-            LogActionsMenu {
-                Button {
-                    presentedSheet = .privacyLogChecks
-                } label: {
-                    Label {
-                        Text("Scan for Privacy Issues")
-                    } icon: {
-                        Image(systemName: "eye.trianglebadge.exclamationmark.fill")
-                            .symbolRenderingMode(.palette)
-                            .foregroundStyle(.white, .red)
-                    }
-                }
-                .disabled(logr.recentLogs.isEmpty)
-
-                Button {
-                    presentedSheet = .issuesSummary
-                } label: {
-                    Label {
-                        Text("Summarize Issues")
-                    } icon: {
-                        Image(systemName: "chart.bar.doc.horizontal.fill")
-                            .symbolRenderingMode(.palette)
-                            .foregroundStyle(.blue)
-                    }
-                }
-                .disabled(logr.recentLogs.isEmpty)
+        LogActionsMenu {
+            Button {
+                presentedSheet = .privacyLogChecks
             } label: {
-                Text("Analyze logs")
+                Label {
+                    Text("Scan for Privacy Issues")
+                } icon: {
+                    Image(systemName: "eye.trianglebadge.exclamationmark.fill")
+                        .symbolRenderingMode(.palette)
+                        .foregroundStyle(.white, .red)
+                }
             }
             .disabled(logr.recentLogs.isEmpty)
-            Divider()
+
+            Button {
+                presentedSheet = .issuesSummary
+            } label: {
+                Label {
+                    Text("Summarize Issues")
+                } icon: {
+                    Image(systemName: "chart.bar.doc.horizontal.fill")
+                        .symbolRenderingMode(.palette)
+                        .foregroundStyle(.blue)
+                }
+            }
+            .disabled(logr.recentLogs.isEmpty)
+        } label: {
+            Text("Analyze logs")
         }
+        .disabled(logr.recentLogs.isEmpty)
+        Divider()
     }
 
     @ViewBuilder
@@ -474,11 +483,19 @@ private extension LogViewer {
 private extension LogViewer {
     func clearAllLogs() {
         Task {
+            // Bodies go even when the entries cannot be cleared: they are what holds request content.
+            var failure: (any Error)?
+            do {
+                try await networkLogger?.clearBodies()
+            } catch {
+                failure = error
+            }
             do {
                 try await logr.clearLogs()
             } catch {
-                showError = error
+                failure = failure ?? error
             }
+            showError = failure
         }
     }
 
@@ -502,19 +519,23 @@ private extension LogViewer {
     }
 }
 
-private struct NonAccessibleFeatureView: View {
-    var body: some View {
-        VStack(spacing: 24) {
-            VStack(spacing: 8) {
-                Text("Missing Feature")
-                    .font(.title3)
-                    .fontWeight(.semibold)
+private struct NetworkSheet: View {
+    @Environment(\.dismiss) private var dismiss
 
-                Text("AI Intelligence tool are only available on from iOS 26 and above.")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-            }
+    var body: some View {
+        NavigationStack {
+            NetworkLogView()
+                .toolbar {
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("Done") {
+                            dismiss()
+                        }
+                    }
+                }
         }
+        #if os(macOS)
+        .frame(minWidth: 520, minHeight: 560)
+        #endif
     }
 }
 
